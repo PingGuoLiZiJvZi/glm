@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "glm-mega-vllm"
+version = "1.0.0"
+
+[project.entry-points."vllm.platform_plugins"]
+glm_mega = "glm_vllm:platform"
+
+[project.entry-points."vllm.general_plugins"]
+glm_mega = "glm_vllm:register"
+
+[tool.setuptools]
+packages = ["glm_vllm"]

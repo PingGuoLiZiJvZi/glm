@@ -1,0 +1,26 @@
+# Local deployment, model weights and archived experiments
+/.archive/
+/GLM-5.3-Flash-w8a8
+/build/
+/intergroup/out/
+/runs/
+/调优计时.json
+*.safetensors
+*.log
+
+# Python caches and build products
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+*.so
+*.so.*
+*.o
+*.a
+
+# Local credentials
+.env
+.env.*
+!.env.example
+/api-key
