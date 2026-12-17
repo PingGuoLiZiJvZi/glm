@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import logging
 from pathlib import Path
+from time import monotonic
 
 import torch
 
@@ -19,8 +20,13 @@ from glm_mega.weights import Weights
 VERSION = "9d00febaab460669e55ef7d83c98bb949431b7f6a010205ddd95a664ed5877cd"
 LIB = Path("build/joint/verified/libglm_mega.so")
 SLOTS = 128
-PAGES = 8192
 PAGE = 128
+POOL_PAGES = 16384
+# A slot's logical page table spans one context, independent of pool size.
+PAGES_PER_SLOT = CONTEXT // PAGE
+# The A2 runtime limits one kernel task to ~1091 s including queue waits.
+# Leave headroom for the longest iteration and the idle polling interval.
+RENEW_SECONDS = 900
 I = torch.int32
 log = logging.getLogger("vllm.glm_mega")
 
@@ -29,11 +35,10 @@ log = logging.getLogger("vllm.glm_mega")
 class Owner:
     key: str
     serial: int
-    arena: int
+    slot: int
     prompt: int
     limit: int
     position: int = 0
-    slot: int = -1
     delivered: int = 0
     done: bool = False
 
@@ -44,7 +49,8 @@ class Owner:
     def descriptor(self, ptr):
         # Only emit this between fully acknowledged steps. Existing KDA
         # state and page mappings remain indexed by the original device slot.
-        row = [int(self.slot >= 0), self.slot, self.position, self.prompt, 0,
+        # READY with position zero reserves an empty slot on both stages.
+        row = [1, self.slot, self.position, self.prompt, 0,
                self.limit, 0, 0, *halves(self.serial), *halves(1), *halves(ptr),
                CONTEXT, self.delivered]
         return row + [0]*(32-len(row))
@@ -80,11 +86,50 @@ class Replica:
         self.storage = [(s,s.dev.alloc(SLOTS*CONTEXT*4))
                         for stage in self.stages for s in stage.sessions]
         self.last_shape = None
+        self.renew_at = monotonic() + RENEW_SECONDS
+
+    def park(self):
+        if self.renew_at is None:
+            return
+        if self.ch.pending or any(s.submissions or s.seq != s.acknowledged
+                                  for s,_ in self.storage):
+            raise RuntimeError("Cannot renew a kernel with unacknowledged batches")
+        # Publish EXIT on both groups before waiting on any ACL stream.
+        for stage in self.stages:
+            stage.publication.submit([s.prepare(kind=3) for s in stage.sessions])
+        for s,_ in self.storage:
+            if s.collect().action != "exit":
+                raise RuntimeError("Kernel did not finish its last batch")
+        self.renew_at = None
+        log.info("Parked resident kernels after batch %d",self.ch.seq)
+
+    def ensure_active(self):
+        now = monotonic()
+        if self.renew_at is not None:
+            if now < self.renew_at:
+                return
+            self.park()
+        # EXIT synchronizes all streams. A fresh kernel polls command 1.
+        # Only launch-local command rings restart. Keep the live owner table,
+        # KV, KDA, TP epochs and monotonic cross-stage batch tickets in HBM.
+        for stage in self.stages:
+            for s,ticket in zip(stage.sessions,stage.publication.tickets,strict=True):
+                empty = torch.zeros(s.ring*128,dtype=torch.uint8)
+                for ptr in (s.commands,s.done,ticket):
+                    s.dev.put(empty,ptr)
+                # Peer buffers were mapped and checked at cold start. They
+                # now contain live data, not the initial all-zero test pages.
+                s.dev.put(torch.zeros(1,dtype=torch.int64),s.queue+17*8)
+                s.seq = s.acknowledged = 0
+        for s,_ in self.storage:
+            s.start()
+        self.renew_at = now + RENEW_SECONDS
+        log.info("Relaunched resident kernels after batch %d, retaining %d owners",
+                 self.ch.seq,len(self.live))
 
     def idle(self):
-        for stage in self.stages:
-            if stage.command(kind=2)[0].action != "drained":
-                raise RuntimeError("unexpected device work")
+        # Queue timeout: keep the model and request state, stop the idle task.
+        self.park()
 
     def retire(self, keys):
         # Normally EOS and length completion reclaim pages in the device ACK.
@@ -94,19 +139,23 @@ class Replica:
         for key in keys:
             x = self.live.pop(key,None)
             if x is not None:
-                self.free.append(x.arena)
+                self.free.append(x.slot)
                 if x.pages:
                     retired.append(x)
         if retired:
             used = sum(x.pages for x in self.live.values())
             for s,_ in self.storage:
-                ids = torch.cat([s.dev.get(s.pages + x.slot*PAGES*4, x.pages, I) for x in retired])
+                ids = torch.cat([s.dev.get(s.pages + x.slot*PAGES_PER_SLOT*4, x.pages, I)
+                                 for x in retired])
                 s.dev.put(ids,s.free+4*used)
 
     def bind(self, order, tokens):
         if self.ch.pending or any(s.seq!=s.acknowledged for s,_ in self.storage):
             raise RuntimeError("cannot replace an owner in flight")
-        held = [x for x in self.live.values() if x.pages]
+        # PP1 can finish the first batch before PP0 sees its ACK. Reserve
+        # even zero-page owners now so neither stage picks a just-freed slot
+        # independently while admitting the second batch.
+        held = [x for x in self.live.values() if not x.done]
         if len({x.slot for x in held})!=len(held):
             raise RuntimeError("duplicate live slot")
         # Words 0 and 1 track occupied pages and slots. Tickets, batch IDs,
@@ -120,12 +169,14 @@ class Replica:
         for x in held:
             counter[32+x.slot] = 1
         selected = [self.live[k] for k in order]
+        # All descriptors are READY. Keep continuing prompts before new ones.
+        selected.sort(key=lambda x: x.position == 0)
         for s,base in self.storage:
             d = s.dev
             for key,ids in tokens.items():
-                d.put(ids,base+self.live[key].arena*CONTEXT*4)
+                d.put(ids,base+self.live[key].slot*CONTEXT*4)
             s.users = [(x.serial,1) for x in selected]
-            s.allocations = [(base+x.arena*CONTEXT*4,CONTEXT) for x in selected]
+            s.allocations = [(base+x.slot*CONTEXT*4,CONTEXT) for x in selected]
             if selected:
                 rows = [x.descriptor(ptr) for x,(ptr,_) in zip(selected,s.allocations,strict=True)]
                 d.put(torch.tensor(rows,dtype=I),s.owners)
@@ -152,6 +203,7 @@ class Replica:
         return result
 
     def execute(self, input_ids, positions, plan):
+        self.ensure_active()
         sizes = plan.num_scheduled_tokens
         order = tuple(sizes)
         retired = plan.finished_req_ids | (plan.preempted_req_ids or set())
@@ -198,9 +250,9 @@ class Replica:
             for r,slot,c in zip(f.batch.requests,f.slots,feedback.commits,strict=True):
                 x = serials[c.request_id]
                 if (x.key in samples or r.history!=x.position or r.length!=sizes[x.key]
-                        or x.slot not in (-1,slot) or c.position!=r.end):
+                        or x.slot!=slot or c.position!=r.end):
                     raise RuntimeError("commit does not match scheduled token range")
-                x.position,x.slot = c.position,slot
+                x.position = c.position
                 x.delivered += int(c.token is not None)
                 x.done = c.finished or x.delivered>=x.limit or x.position==CONTEXT
                 samples[x.key] = [] if c.token is None else [c.token]
@@ -220,12 +272,13 @@ def resident():
         raise RuntimeError("Expected the verified 9d00feba library")
     weights = Weights()
     with devices(LIB,joint=True) as ranks,ports(ranks) as mapped,ThreadPoolExecutor(2) as workers:
-        left = workers.submit(Stage,ranks[:4],weights,None,joint=True)
-        back = BackStage(ranks[4:],weights,joint=True)
+        left = workers.submit(Stage,ranks[:4],weights,None,pages=POOL_PAGES,joint=True)
+        back = BackStage(ranks[4:],weights,pages=POOL_PAGES,joint=True)
         replica = Replica(left.result(),back,mapped)
         try:
             list(workers.map(lambda s:s.start(),replica.stages))
-            log.info("Mega resident %s ready on PP0 1,3,5,7 and PP1 8,9,10,11",VERSION)
+            log.info("Mega resident %s ready on PP0 1,3,5,7 and PP1 8,9,10,11 with %d usable KV pages",
+                     VERSION,POOL_PAGES)
             yield replica
         finally:
             for stage in replica.stages:

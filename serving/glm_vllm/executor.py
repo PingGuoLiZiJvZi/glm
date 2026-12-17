@@ -10,7 +10,7 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.outputs import ModelRunnerOutput
 
 from .config import Glm5NextForCausalLM
-from .replica import inputs, resident, PAGE, PAGES, SLOTS
+from .replica import inputs, resident, PAGE, POOL_PAGES, SLOTS
 
 log = logging.getLogger("vllm.glm_mega")
 
@@ -48,13 +48,13 @@ class MegaExecutor(Executor):
 
     def determine_available_memory(self):
         # vLLM reserves block zero as its null block. No space for it is
-        # allocated on the device, where all 8192 pages are usable.
-        return [(PAGES+1)*sum(s.page_size_bytes for s in self.get_kv_cache_specs()[0].values())]
+        # allocated on the device, where all physical pages are usable.
+        return [(POOL_PAGES+1)*sum(s.page_size_bytes for s in self.get_kv_cache_specs()[0].values())]
 
     def initialize_from_config(self,kv_cache_configs):
         cfg, = kv_cache_configs
-        if cfg.num_blocks!=PAGES+1:
-            raise RuntimeError(f"Expected {PAGES} usable pages, got {cfg.num_blocks-1}")
+        if cfg.num_blocks!=POOL_PAGES+1:
+            raise RuntimeError(f"Expected {POOL_PAGES} usable pages, got {cfg.num_blocks-1}")
         self.thread = Thread(target=self._run,daemon=True,name="glm-pp2-tp4")
         self.thread.start()
         self.ready.result()
