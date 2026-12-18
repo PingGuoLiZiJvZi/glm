@@ -92,7 +92,7 @@ class Channel:
                 self.buffers[s]=(s.dev.alloc(8192,zero=True),s.dev.alloc(256*s.ring,zero=True),
                                  s.dev.alloc(2048*s.ring,zero=True),s.dev.alloc(128*s.ring,zero=True))
 
-    def _command(self,stage,mode,batch,options):
+    def _prepare(self,stage,mode,batch,options):
         import torch
         bank=batch%2
         incoming=mode==2
@@ -116,7 +116,27 @@ class Channel:
             d.put(torch.tensor(args,dtype=torch.int64),desc)
             d.put(torch.tensor([header if incoming else 0,feedback if incoming else 0,desc],
                                dtype=torch.int64),cmd+13*8)
-        stage.publication.submit(plans)
+        return plans
+
+    def _command(self,stage,mode,batch,options):
+        stage.publication.submit(self._prepare(stage,mode,batch,options))
+
+    def prepare_decode(self):
+        """Populate free command slots. Without tickets neither stage can run."""
+        if len(self.pending)!=1 or self.seq>=2**31-1:
+            raise BufferError("expected one occupied bank")
+        # The other batch is still in flight, so at most 64 owners
+        # can be eligible. Only survivors of the ACK will be selected.
+        return [(g,g.sessions[0].seq,self._prepare(g,mode,self.seq,dict(row_limit=64)))
+                for g,mode in ((self.back,2),(self.front,1))]
+
+    def publish_decode(self,commands):
+        if any(g.sessions[0].seq!=seq or plans[0]!=self.seq for g,seq,plans in commands):
+            raise BufferError("stale decode commands")
+        for g,_,plans in commands:
+            g.publication.submit(plans)
+        self.pending.append(self.seq)
+        self.seq+=1
 
     def launch(self,*,hold_receiver=False,**options):
         if len(self.pending)>=2 or self.seq>=2**31-1:

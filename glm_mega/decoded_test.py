@@ -28,6 +28,8 @@ def fixture(label,ends):
     slots=[]
     refs=[]
     for i,end in enumerate(ends):
+        pooled=min(end//4*4,2048)
+        live=pooled+end%4
         if label in ("D1","D1next","D2","D4","D8"):
             folder=f"/runs/D{n}"
             step=2 if label=="D1next" else n
@@ -37,11 +39,11 @@ def fixture(label,ends):
             assert len(kv)==end
         else:
             group=torch.randperm(end//4,generator=g)[:512].sort().values
-            selected[i,:2048]=(4*group[:,None]+torch.arange(4)).flatten()
-            selected[i,2048:2048+end%4]=torch.arange(end//4*4,end)
+            selected[i,:pooled]=(4*group[:,None]+torch.arange(4)).flatten()
+            selected[i,pooled:live]=torch.arange(end//4*4,end)
             kv=torch.empty(end,512,dtype=torch.bfloat16)
-            kv[selected[i,:2048+end%4].long()]=torch.randn(2048+end%4,512,generator=g).bfloat16()
-        pages=(selected[i,:2048+end%4]//128).unique()
+            kv[selected[i,:live].long()]=torch.randn(live,512,generator=g).bfloat16()
+        pages=(selected[i,:live]//128).unique()
         for page in pages:
             table[n-i,page]=len(slots)
             chunk=kv[int(page)*128:(int(page)+1)*128]
@@ -108,12 +110,15 @@ def trial(d,label,ends,ref):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native",action="store_true")
+    parser.add_argument("--mixed",action="store_true")
     parser.add_argument("--library",type=Path,default=Path("build/libglm_mega.so"))
     parser.add_argument("--sizes",nargs="+",type=int,choices=range(1,65))
     args=parser.parse_args()
     cases={"D1":[4097],"D1next":[4098],"D2":[4097,4097],
            "two_tails":[2048,4099],"long":[1048575]}
-    if args.sizes:
+    if args.mixed:
+        cases={"mixed64":[4096+i%4 for i in range(53)]+[2,7,16,36,127,128,129,1041,2045,2046,2047]}
+    elif args.sizes:
         cases={f"D{k}":([4097]*k if k in (1,2,4,8)
                         else [4096+i%4 for i in range(k)]) for k in args.sizes}
     paths={k:Path(f"/runs/decoded-{k}.safetensors") for k in cases}

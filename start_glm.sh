@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
 umask 077
 engine=glm53-vllm
-version=9d00febaab460669e55ef7d83c98bb949431b7f6a010205ddd95a664ed5877cd
+version=02e01cb481654d7f33fb3022e875695ff264b864538c555b96b4bb9c2b819330
 image=qwen38-ascend:verified
 library="$PWD/build/joint/libglm_mega.so"
 state="$HOME/.local/state/glm-mega"

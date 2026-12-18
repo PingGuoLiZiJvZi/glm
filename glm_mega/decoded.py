@@ -8,7 +8,8 @@ DEPTH=2064
 
 
 def eligible(batch):
-    return batch.mode=="decode" and all(r.end>=2048 for r in batch.requests)
+    return (batch.mode=="decode" and
+            sum(min(2048,r.end) for r in batch.requests)>=batch.n*(1024 if batch.n>=3 else 2048))
 
 
 def leading(batch):
@@ -43,15 +44,16 @@ def emit(p,label,q,kv,idx,ptr,stride,logits,vt,dst):
 
 def native(q,kv,selected,exp,*,details=False):
     from .ordered import router_linear,div
-    if q.shape!=(1,16,512) or len(kv)<2048 or selected.shape!=(1,2056):
-        raise ValueError("one decode request with a full selected set required")
+    if q.shape!=(1,16,512) or not len(kv) or selected.shape!=(1,2056):
+        raise ValueError("one decode request required")
     pos=selected[0]
-    live=2048+len(kv)%4
-    groups=pos[:2048].view(-1,4)
+    pooled=min(2048,len(kv)//4*4)
+    live=pooled+len(kv)%4
+    groups=pos[:pooled].view(-1,4)
     if (not torch.all(pos[:live].diff()>0) or pos[0]<0 or pos[live-1]>=len(kv)
             or not (pos[live:]==-1).all() or (groups[:,0]%4).any()
             or not (groups.diff()==1).all()
-            or not torch.equal(pos[2048:live],torch.arange(len(kv)//4*4,len(kv)))):
+            or not torch.equal(pos[pooled:live],torch.arange(len(kv)//4*4,len(kv)))):
         raise ValueError("invalid selected prefix or tail")
     keys=F.pad(kv[pos[:live].long()],(0,0,0,DEPTH-live))
     if hasattr(torch.npu,"matmul"):

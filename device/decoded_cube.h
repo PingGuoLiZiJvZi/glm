@@ -3,7 +3,7 @@
 
 namespace glm {
 // op34: Q[rows,16,512] and paged BF16 KV -> raw FP32 [rows,16,2064].
-// Each request has one query and at least 2048 visible positions.
+// Zero-fill the unused part of each request's last panel and any later panels.
 FUNC void decoded_qk(Op op, U rows, IP req, U first=0, FP panel=nullptr) {
     constexpr U M = 16, D = 512, N = 128, BK = 128, C0 = 16;
     constexpr U K = 2064, PANELS = 17, SLOT = N * BK;
@@ -29,17 +29,18 @@ FUNC void decoded_qk(Op op, U rows, IP req, U first=0, FP panel=nullptr) {
         const U end = request[2] + 1 + (shared ? first + row - request[0] : 0);
         const I slot = request[3];
         const bool tail = col == 2048;
-        const U width = tail ? 16 : N, live = tail ? end%4 : N;
+        const U width = tail ? 16 : N;
+        const U count = end < 2048 ? end : 2048 + end%4;
+        const U live = col >= count ? 0 : (count-col < width ? count-col : width);
         Nd2NzParams nd{};
         nd.ndNum = 1;
         nd.nValue = nd.dstNzC0Stride = M;
         nd.dValue = nd.srcDValue = D;
         nd.dstNzNStride = nd.dstNzMatrixStride = 1;
         DataCopy(a, query[(first+row)*M*D], nd);
-        if (tail) {
-            // Even an empty tail has a full 16-column output panel.
+        if (live < width) {
             InitConstValue(b.ReinterpretCast<uint16_t>(),
-                           InitConstValueParams<uint16_t>{1, 16*D/C0, 0, 0});
+                           InitConstValueParams<uint16_t>{1, uint16_t(width*D/C0), 0, 0});
             PipeBarrier<PIPE_MTE2>();
         }
         nd.dstNzC0Stride = width;
@@ -48,7 +49,7 @@ FUNC void decoded_qk(Op op, U rows, IP req, U first=0, FP panel=nullptr) {
             // ix_emit and the parallel AIV check the consecutive pool lanes.
             // One aligned run cannot cross a logical page.
             const U pos = positions[i], logical = pos / 128;
-            const U run = tail ? live : 4;
+            const U run = live-i < 4 ? live-i : 4;
             if (pos%4 || pos >= end || run > end-pos || logical >= stride) {
                 valid = false;
                 break;

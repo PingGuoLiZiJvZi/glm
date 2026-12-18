@@ -1,5 +1,6 @@
 """Custom vLLM V1 executor. One device thread owns the ACL lifecycle."""
 from concurrent.futures import Future
+from dataclasses import dataclass, field
 import logging
 from queue import Empty, Queue
 from threading import Thread
@@ -15,21 +16,28 @@ from .replica import inputs, resident, PAGE, POOL_PAGES, SLOTS
 log = logging.getLogger("vllm.glm_mega")
 
 
+@dataclass
+class Work:
+    plan: object
+    result: Future = field(default_factory=Future)
+    following: object = None
+
+
 class MegaExecutor(Executor):
     backend = staticmethod(resident)
 
     @classmethod
     def supports_async_scheduling(cls):
-        # PP1 sampling and PP0 feedback are part of execute_model.
-        return False
+        return True
 
     def _init_executor(self):
-        if (self.cache_config.enable_prefix_caching or self.scheduler_config.async_scheduling
+        if (self.cache_config.enable_prefix_caching
                 or self.scheduler_config.max_num_seqs>SLOTS
                 or self.scheduler_config.max_num_batched_tokens>8192
                 or self.cache_config.block_size!=PAGE or self.speculative_config is not None):
             raise ValueError("Incompatible vLLM scheduler configuration for the resident model")
         self.queue = Queue()
+        self.submitted = None
         self.thread = None
         self.ready = Future()
         self.fault = None
@@ -73,9 +81,9 @@ class MegaExecutor(Executor):
                         continue
                     if work is None:
                         break
-                    plan,current = work
+                    plan,current = work.plan,work.result
                     ids,positions = inputs(plan)
-                    result = model(ids,positions,replica=replica,plan=plan)
+                    result = model(ids,positions,replica=replica,plan=plan,work=work)
                     keys = list(result)
                     current.set_result(ModelRunnerOutput(
                         req_ids=keys, req_id_to_index={k:i for i,k in enumerate(keys)},
@@ -90,11 +98,28 @@ class MegaExecutor(Executor):
                 current.set_exception(exc)
             elif self.callback is not None:
                 self.callback()
+            while not self.queue.empty():
+                pending = self.queue.get_nowait()
+                if pending is not None:
+                    pending.result.set_exception(exc)
 
     def execute_model(self,scheduler_output,non_block=False):
         self.check_health()
-        future = Future()
-        self.queue.put((scheduler_output,future))
+        work = Work(scheduler_output)
+        # V1 schedules up to two plans, in order. Only the device thread
+        # consumes the queue. It can see the next plan before returning this one.
+        if self.submitted is not None:
+            self.submitted.following = scheduler_output
+        self.submitted = work
+        self.queue.put(work)
+        return work.result if non_block else work.result.result()
+
+    def sample_tokens(self,grammar_output,non_block=False):
+        # V1's batch queue calls sample_tokens after execute_model. PP1
+        # already samples and publishes the IDs directly to PP0.
+        if grammar_output is not None or self.submitted is None:
+            raise RuntimeError("Expected a scheduled unstructured batch")
+        future = self.submitted.result
         return future if non_block else future.result()
 
     def check_health(self):

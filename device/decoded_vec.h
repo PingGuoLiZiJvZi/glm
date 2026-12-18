@@ -2,7 +2,7 @@
 #include "vector.h"
 
 namespace glm {
-// Jobs span a full 16-position tile or the 0..3 positions after 512 pools.
+// A partial tile ends with up to three positions outside complete pools.
 // The allocator checks slot and physical-page capacity before dispatch.
 DEV bool decoded_load(Op op, I slot, U end, LocalTensor<I> selected, U live, B raw, bool cached_pages) {
     if (slot<0) return false;
@@ -11,10 +11,10 @@ DEV bool decoded_load(Op op, I slot, U end, LocalTensor<I> selected, U live, B r
     U cached=stride;
     I page=-1;
     for (U i=0; i<live; i+=4) {
-        U pos=selected.GetValue(i), run=live<4 ? live : 4;
+        U pos=selected.GetValue(i), run=live-i<4 ? live-i : 4;
         U logical=pos/128;
         if (pos>=end || pos%4 || pos+run>end || logical>=stride ||
-            (live<4 && pos+run!=end)) return false;
+            (run<4 && pos+run!=end)) return false;
         for (U j=1; j<run; ++j)
             if (U(selected.GetValue(i+j))!=pos+j) return false;
         if (logical!=cached) {
@@ -40,7 +40,7 @@ DEV void vt_selection(Op op,U row,U tile,U tail,LocalTensor<I> selected) {
                     DataCopyPadExtParams<I>{false,0,0,0});
 }
 
-// op 36. Independent decode requests, each with history+1 >= 2048.
+// op 36. Independent decode requests with a per-row visible length.
 // [1] BF16 KV, [2] I32 selected[rows,2056], [3,4] page table and stride,
 // [5] FP32 VT[rows,258,512,8]. Carry round-robin assignment across rows.
 template<bool Stream=false> FUNC void decoded_vt(Op op, U rows, U id, IP req, U first=0, FP panel=nullptr, bool individual=false) {
@@ -91,7 +91,9 @@ template<bool Stream=false> FUNC void decoded_vt(Op op, U rows, U id, IP req, U 
             if constexpr (Stream) WaitFlag<HardEvent::V_MTE2>(bank);
             auto raw=bf(Stream ? 28800+bank*4096 : 20672);
             auto out=f(4096+bank*8192);
-            U live=tile<128 ? 16 : tail;
+            const U count=end<2048 ? end : 2048+tail;
+            const U col=tile*16;
+            U live=col>=count ? 0 : (count-col<16 ? count-col : 16);
             if (!live) {
                 if constexpr (Stream) {
                     SetFlag<HardEvent::V_MTE2>(bank);
@@ -138,19 +140,21 @@ template<bool Stream=false> FUNC void decoded_vt(Op op, U rows, U id, IP req, U 
 // A full 64-lane zero block completes the first reduction for tail==0.
 DEV void decoded_head(Op op, U job, IP req, U step) {
     const U end=step ? U(req[2])+step+job/16 : U(req[(job/16)*8+2])+1;
-    const U tail=end%4, live=2048+tail;
+    const U tail=end<2048 ? 0 : end%4, live=end<2048 ? end : 2048+tail;
     auto data=gm((FP)op[1]+job*2064);
     auto prob=f(), score=f(2112), partial=f(4224), result=f(4288), broad=f(4296);
     DataCopyPad(prob,data,DataCopyExtParams{1,live*4,0,0,0},
                 DataCopyPadExtParams<float>{false,0,0,0.f});
-    Duplicate(score[2048],-0x1p+125f,64);
+    if (live<2048) Duplicate(score,-0x1p+125f,2112);
+    else Duplicate(score[2048],-0x1p+125f,64);
     Duplicate(result,0.f,8); v();
     fence<HardEvent::MTE2_V>();
     Muls(score,prob,1.f/16.f,live); v();
     WholeReduceMax(partial,score,64,33,1,1,8,ReduceOrder::ORDER_ONLY_VALUE); v();
     WholeReduceMax(result,partial,33,1,1,1,8,ReduceOrder::ORDER_ONLY_VALUE); v();
     Brcb(broad,result,1,{1,8});
-    Duplicate(prob[2048],0.f,64);
+    if (live<2048) Duplicate(prob,0.f,2112);
+    else Duplicate(prob[2048],0.f,64);
     Duplicate(partial,0.f,64); v();
     Sub(score,score,broad,64,33,{1,1,0,8,8,0}); v();
     Exp(prob,score,live); v();

@@ -139,20 +139,32 @@ class Session:
         self.submissions[self.seq]=(batch_id,perf_counter_ns())
         self.dev.put(tag,self.commands+slot*128)
 
-    def collect(self, timeout=60):
-        if self.seq<=self.acknowledged:
+    def _wait_done(self, seq, timeout):
+        if not self.acknowledged < seq <= self.seq:
             raise BufferError("no outstanding commands")
         d=self.dev
-        slot=self.acknowledged%self.ring
-        seq=self.acknowledged+1
+        slot=(seq-1)%self.ring
         end=monotonic()+timeout
         while True:
             flags=d.get(self.done+slot*128,8,I)
             now=perf_counter_ns()
             if flags[0].item()==seq and flags[7].item()==seq:
-                break
+                return slot,now
             if monotonic()>=end:
                 raise TimeoutError(f"rank {d.rank} waiting for {seq}, saw {flags.tolist()}")
+
+    def pending_owners(self):
+        """Read the last ACK without releasing any slots in the ring."""
+        slot,_=self._wait_done(self.seq,60)
+        header=self.dev.get(self.status+slot*128,8,I).tolist()
+        if ACTIONS[header[0]]!="blocked" or not 0<=header[7]<=self.slots:
+            raise RuntimeError(f"expected a pending batch after ACK: {header}")
+        return header[7]
+
+    def collect(self, timeout=60):
+        d=self.dev
+        seq=self.acknowledged+1
+        slot,now=self._wait_done(seq,timeout)
         self.acknowledged=seq
         batch_id,beg=self.submissions.pop(seq)
         status=d.get(self.status+slot*128,32,I).tolist()

@@ -26,8 +26,8 @@ class Glm5NextForCausalLM(nn.Module):
         super().__init__()
         self.config = vllm_config.model_config.hf_config
 
-    def forward(self, input_ids, positions, *, replica, plan):
-        return replica.execute(input_ids, positions, plan)
+    def forward(self, input_ids, positions, *, replica, plan, work=None):
+        return replica.execute(input_ids, positions, plan, work=work)
 
     def embed_input_ids(self, input_ids):
         raise NotImplementedError("Embedding is fused into resident PP0")

@@ -17,7 +17,7 @@ from glm_mega.runtime import devices
 from glm_mega.stage import Stage
 from glm_mega.weights import Weights
 
-VERSION = "9d00febaab460669e55ef7d83c98bb949431b7f6a010205ddd95a664ed5877cd"
+VERSION = "02e01cb481654d7f33fb3022e875695ff264b864538c555b96b4bb9c2b819330"
 LIB = Path("build/joint/verified/libglm_mega.so")
 SLOTS = 128
 PAGE = 128
@@ -86,6 +86,10 @@ class Replica:
         self.storage = [(s,s.dev.alloc(SLOTS*CONTEXT*4))
                         for stage in self.stages for s in stage.sessions]
         self.last_shape = None
+        self.carried = None
+        self.rolls = self.overlaps = 0
+        self.roll_shape = None
+        self.shape_runs = 0
         self.renew_at = monotonic() + RENEW_SECONDS
 
     def park(self):
@@ -163,12 +167,12 @@ class Replica:
         counter = torch.zeros(256,dtype=I)
         counter[0] = sum(x.pages for x in held)
         counter[1] = len(held)
-        counter[6] = len(order)
+        counter[6] = sum(not self.live[k].done for k in order)
         if self.ch.seq:
             counter[12],counter[13] = self.ch.seq-1,1
         for x in held:
             counter[32+x.slot] = 1
-        selected = [self.live[k] for k in order]
+        selected = [self.live[k] for k in order if not self.live[k].done]
         # All descriptors are READY. Keep continuing prompts before new ones.
         selected.sort(key=lambda x: x.position == 0)
         for s,base in self.storage:
@@ -183,29 +187,111 @@ class Replica:
             d.put(counter,s.counter)
         self.order = order
 
-    def launch(self, ordered, sizes):
-        # vLLM budgets the entire iteration. The second device batch can
-        # have a shorter final prompt chunk. It must not spend the first
-        # batch's budget again.
-        if len(ordered)<=64:
-            return (self.ch.step(row_limit=sum(sizes.values())),)
-        ch = self.ch
-        for group in (ordered[:64],ordered[64:]):
-            ch.launch(row_limit=sum(sizes[k] for k in group))
-        ch.acknowledge()
-        ch.acknowledge()
-        sent = [ch.collect(ch.front) for _ in range(2)]
-        ack = [ch.collect(ch.front,kind) for kind in ("blocked","drained")]
-        result = []
-        for pre,committed in zip(sent,ack,strict=True):
-            post,reply = ch.receive(pre)
-            result.append((pre,post,committed,reply))
-        return result
+    def can_roll(self, following, ordered):
+        # Only consume a real V1 reservation. Preemption and changing owners
+        # require a drained queue before replacing the shared descriptors.
+        if (following is None or following.finished_req_ids or following.preempted_req_ids
+                or following.scheduled_new_reqs or monotonic() >= self.renew_at
+                or tuple(following.num_scheduled_tokens) != self.order
+                or len(ordered) != len(self.live)
+                or any(n != 1 for n in following.num_scheduled_tokens.values())):
+            return False
+        cached = following.scheduled_cached_reqs
+        if cached.resumed_req_ids or len(cached.req_ids) != len(ordered):
+            return False
+        return all(self.live[k].position+1 == pos and pos < CONTEXT
+                   for k,pos in zip(cached.req_ids,cached.num_computed_tokens,strict=True))
 
-    def execute(self, input_ids, positions, plan):
-        self.ensure_active()
-        sizes = plan.num_scheduled_tokens
-        order = tuple(sizes)
+    def launch(self, ordered, sizes, plan, work):
+        ch = self.ch
+        decode = work is not None and all(
+            self.live[k].position >= self.live[k].prompt for k in ordered)
+        if self.carried is None:
+            # Keep the halves close in duration when owners finish or are
+            # preempted. One remaining owner cannot advance until its ACK.
+            split = (len(ordered)+1)//2 if decode else 64
+            if len(ordered)<=split:
+                return (ch.step(row_limit=sum(sizes.values())),)
+            # PP0 runs B while PP1 consumes A. ACK A must follow B on PP0.
+            for group in (ordered[:split],ordered[split:]):
+                ch.launch(row_limit=sum(sizes[k] for k in group))
+            ch.acknowledge()
+            first = ch.collect(ch.front)
+        else:
+            reserved,first = self.carried
+            self.carried = None
+            if reserved is not plan:
+                raise RuntimeError("out-of-order V1 pipeline reservation")
+            if not ch.pending:
+                # All of the preceding B finished. Only A was issued.
+                ack = ch.collect(ch.front,"drained")
+                post,feedback = ch.receive(first)
+                return ((first,post,ack,feedback),)
+
+        # Fill the unused ring slot while the device is still busy. Release
+        # only after the ACK and a matching V1 reservation. A discarded
+        # preparation has no ticket and is overwritten by the next command.
+        leader = ch.front.sessions[0]
+        # A carried pair can have fewer survivors than the original split.
+        # The published owner count is authoritative until the pair drains.
+        front_count = len(first[0].slots)
+        prepared = ch.prepare_decode() if decode else None
+        owners = leader.pending_owners() if decode else None
+        following = work.following if work is not None else None
+        # ACK A still counts the in-flight B slots. If A lost an owner,
+        # regroup at the next boundary without risking an empty publication.
+        roll = (owners == len(ordered)
+                and self.can_roll(following,ordered))
+        if roll:
+            ch.publish_decode(prepared)
+        ch.acknowledge()
+        # Both runs and both ACKs fit in the four-entry front ring. Validate
+        # all ranks while computing the next group, before reusing its mail.
+        second = ch.collect(ch.front)
+        ack_a = ch.collect(ch.front,"blocked")
+        post_a,feedback_a = ch.receive(first)
+        if roll:
+            # The first group is in flight again. PP0 selects just
+            # surviving B owners. PP1 follows the transmitted owner list.
+            prepared = ch.prepare_decode()
+            remaining = leader.pending_owners()-front_count
+            if not 0 <= remaining <= len(ordered)-front_count:
+                raise RuntimeError("invalid surviving owner count")
+            if remaining:
+                ch.publish_decode(prepared)
+            ch.acknowledge()
+            ahead = ch.collect(ch.front)
+            self.carried = following,ahead
+        ack_b = ch.collect(ch.front,"blocked" if roll else "drained")
+        post_b,feedback_b = ch.receive(second)
+        if roll:
+            # B's PP1 work and the next PP0 work both fit between B's send
+            # and its ACK. Use durations only, without cross-card clock offsets.
+            lower = min((a.wire[1]-a.trace[0]) + (z.wire[1]-z.trace[0])
+                        - (c.trace[-1]-b.wire[1])
+                        for a,z,c,b in zip(ahead,post_b,ack_b,second,strict=True))
+            self.rolls += 1
+            self.overlaps += int(lower > 0)
+            shape = (front_count,len(second[0].slots))
+            if shape != self.roll_shape:
+                self.roll_shape,self.shape_runs = shape,0
+            self.shape_runs += 1
+            if self.shape_runs in (1,4,8) or self.rolls % 128 == 0:
+                cycle = (ahead[0].trace[0]-first[0].trace[0])/50000
+                pp0 = sum(g[0].wire[1]-g[0].trace[0] for g in (first,second))/50000
+                pp1 = sum(g[0].wire[1]-g[0].trace[0] for g in (post_a,post_b))/50000
+                log.info("Mega pipeline PP1 batch=%d PP0 next=%d overlap_min_ms=%.3f "
+                         "confirmed=%d/%d decode=%d cycle_ms=%.3f pp0_ms=%.3f pp1_ms=%.3f "
+                         "split=%d+%d",
+                         second[0].batch.batch_id,ahead[0].batch.batch_id,
+                         max(0,lower)/50000,self.overlaps,self.rolls,len(ordered),cycle,pp0,pp1,
+                         *shape)
+        return ((first,post_a,ack_a,feedback_a),(second,post_b,ack_b,feedback_b))
+
+    def execute(self, input_ids, positions, plan, *, work=None):
+        if self.carried is None:
+            self.ensure_active()
+        order = tuple(plan.num_scheduled_tokens)
         retired = plan.finished_req_ids | (plan.preempted_req_ids or set())
         self.retire(retired)
         for key in plan.finished_req_ids:
@@ -225,14 +311,17 @@ class Replica:
             tokens[key] = torch.tensor(ids,dtype=I)
         if order!=self.order or tokens or retired:
             self.bind(order,tokens)
-        if not order:
-            return {}
+        # V1 may already have reserved a placeholder when PP1 observed EOS.
+        # Its result will be dropped by V1. Never execute a reclaimed slot.
+        sizes = {k:n for k,n in plan.num_scheduled_tokens.items() if not self.live[k].done}
+        if not sizes:
+            return {k:[] for k in order}
         if len(order)>SLOTS or sum(sizes.values())>8192:
             raise ValueError("iteration exceeds the resident plan")
         # The device honors decode, active prefill, new prefill priority.
         groups = [[],[],[]]
         serials = {}
-        for k in order:
+        for k in sizes:
             x = self.live[k]
             if x.done or x.position!=positions[k] or not 0<sizes[k]<=max(1,x.prompt-x.position):
                 raise RuntimeError("vLLM position diverged from device ACK")
@@ -241,7 +330,7 @@ class Replica:
         ordered = sum(groups,[])
         if any(x.position+sizes[k]<x.prompt for k in ordered[:-1] for x in [self.live[k]]):
             raise RuntimeError("only the last active prompt may be chunked")
-        replies = self.launch(ordered,sizes)
+        replies = self.launch(ordered,sizes,plan,work)
         samples = {}
         for sent,post,ack,feedback in replies:
             f,z = sent[0],post[0]
@@ -261,15 +350,15 @@ class Replica:
         shape = [(o[0][0].batch.graph,o[0][0].batch.n) for o in replies]
         if tokens or shape!=self.last_shape:
             log.info("Mega iteration %d decode=%d prefill=%d admitted=%d graph/rows=%s",
-                     self.ch.seq,len(groups[0]),len(order)-len(groups[0]),len(tokens),shape)
+                     self.ch.seq,len(groups[0]),len(sizes)-len(groups[0]),len(tokens),shape)
         self.last_shape = shape
-        return samples
+        return {k:samples.get(k,[]) for k in order}
 
 
 @contextmanager
 def resident():
     if sha256(LIB.read_bytes()).hexdigest()!=VERSION:
-        raise RuntimeError("Expected the verified 9d00feba library")
+        raise RuntimeError("Expected the verified 02e01cb4 library")
     weights = Weights()
     with devices(LIB,joint=True) as ranks,ports(ranks) as mapped,ThreadPoolExecutor(2) as workers:
         left = workers.submit(Stage,ranks[:4],weights,None,pages=POOL_PAGES,joint=True)

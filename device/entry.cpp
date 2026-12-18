@@ -351,10 +351,18 @@ DEV void execute(Op plan, Op queue, U rounds) {
         const U kda_rows=rows-decodes;
         const bool irregular=(!sender || online) && count==decodes+1 && kda_rows>=4096;
         const bool regular=(count==1 || prefix) && kda_rows>=128 && kda_rows%16==0;
-        bool selected=decode && rows==count;
-        for (U owner=0;selected && owner<count;++owner)
-            selected=req[owner*8+2]>=2047;
-        selected=selected || prefix;
+        // A newly admitted short row must not move a full decode batch
+        // back to the online reduction. Amortize the fixed 2064-wide
+        // panels over the actual number of selected keys in the batch.
+        bool selected=prefix!=0;
+        if (decode && rows==count) {
+            U keys=0;
+            for (U owner=0;owner<count;++owner) {
+                U end=req[owner*8+2]+1;
+                keys+=end<2048 ? end : 2048;
+            }
+            selected=keys>=rows*(rows>=3 ? 1024 : 2048);
+        }
         U join=length;
         for (U i=0; i<length; ++i) {
             Op op = ops+i*32;
